@@ -74,8 +74,20 @@ struct State {
     /// Events heard in hooks that have no server host (damage): fired on the next tick.
     /// HMOD-GAP(damage-cancel): the hook only has a level host, which cannot run the scripts, so
     /// `cancel event` on `on damage` cannot stop the hit.
-    queued: Vec<(&'static str, Event)>,
+    queued: Vec<(String, Event)>,
     names: HashMap<u128, String>,
+    /// The scripts are running (the manager is taken out and the lock released): a hook fired by
+    /// their own actions (a console `weather` -> `weather_change`) must not wait for them.
+    busy: bool,
+}
+
+/// Clears `busy` when the scripts are done, also when they panicked.
+struct Busy<'a>(&'a Mutex<State>);
+
+impl Drop for Busy<'_> {
+    fn drop(&mut self) {
+        lock(self.0).busy = false;
+    }
 }
 
 fn lock(m: &Mutex<State>) -> std::sync::MutexGuard<'_, State> {
@@ -1124,12 +1136,18 @@ fn level_name_from_properties(text: &str) -> String {
 
 impl Skript {
     /// Runs `f` with the manager, loading the scripts the first time (and after the folder changed).
+    /// Runs `f` with the script manager. The state lock is released while the scripts run, so a
+    /// hook their own actions fire on this thread does not deadlock: such a nested call gets None
+    /// (events are queued for the next tick by `fire_cancellable`).
     fn with_manager<R>(
         &self,
         host: &mut dyn ServerHost,
-        f: impl FnOnce(&mut State, &mut Manager, &Bridge<'_>) -> R,
-    ) -> R {
+        f: impl FnOnce(&mut Manager, &Bridge<'_>) -> R,
+    ) -> Option<R> {
         let mut st = lock(&self.st);
+        if st.busy {
+            return None;
+        }
         let bridge = Bridge {
             host: RefCell::new(host),
             level_name: st.level_name.clone(),
@@ -1144,9 +1162,11 @@ impl Skript {
             m.load_dir(&bridge);
             st.manager = Some(m);
         }
-        // The manager is taken out while `f` runs, so `f` may also look at the state.
         let mut m = st.manager.take().expect("set above");
-        let out = f(&mut *st, &mut m, &bridge);
+        st.busy = true;
+        drop(st);
+        let busy = Busy(&self.st);
+        let out = f(&mut m, &bridge);
         for (action, name) in bridge.script_requests.take() {
             match action.as_str() {
                 "reload" => {
@@ -1166,8 +1186,14 @@ impl Skript {
                 }
             }
         }
-        st.manager = Some(m);
-        out
+        let mut st = lock(&self.st);
+        // A config reload that changed the folder while the scripts ran wins: the next use loads it.
+        if st.manager.is_none() {
+            st.manager = Some(m);
+        }
+        drop(st);
+        drop(busy);
+        Some(out)
     }
 
     fn load_config(&self, text: &str) {
@@ -1210,11 +1236,18 @@ fn player_event(sk: &Skript, uuid: u128) -> Event {
 /// triggers run before this returns, so the cancel flag is set by then.
 fn fire_cancellable(sk: &Skript, host: &mut dyn ServerHost, names: &[&str], data: Event) -> Flow {
     let probe = data.clone();
-    sk.with_manager(host, |_, m, b| {
+    let ran = sk.with_manager(host, |m, b| {
         for name in names {
             m.fire(b, name, data.clone());
         }
     });
+    if ran.is_none() {
+        // Fired by the scripts' own action: heard on the next tick (it can no longer be cancelled).
+        let mut st = lock(&sk.st);
+        for name in names {
+            st.queued.push(((*name).to_owned(), data.clone()));
+        }
+    }
     if probe.is_cancelled() {
         Flow::Cancel
     } else {
@@ -1342,11 +1375,11 @@ impl Hooks for Skript {
             .map(|p| level_name_from_properties(&p))
             .unwrap_or_else(|_| "world".to_owned());
         lock(&self.st).level_name = level_name;
-        self.with_manager(host, |_, m, b| m.fire(b, "server start", Event::default()));
+        self.with_manager(host, |m, b| m.fire(b, "server start", Event::default()));
     }
 
     fn server_stopping(&self, host: &mut dyn ServerHost, _: &mut ServerStoppingEvent) {
-        self.with_manager(host, |_, m, b| m.fire(b, "server stop", Event::default()));
+        self.with_manager(host, |m, b| m.fire(b, "server stop", Event::default()));
     }
 
     /// Declares the plugin.yml permissions (default op: operator level 2 without a permission provider's
@@ -1370,7 +1403,7 @@ impl Hooks for Skript {
 
     fn register_commands(&self, host: &mut dyn ServerHost, event: &mut RegisterCommandsEvent<'_>) {
         // The scripts' `command /name:` triggers and their aliases (loads the scripts on the first call).
-        let infos = self.with_manager(host, |_, m, _| m.command_infos());
+        let infos = self.with_manager(host, |m, _| m.command_infos()).unwrap_or_default();
         let mut seen = std::collections::HashSet::new();
         for (name, info) in infos {
             for label in std::iter::once(name).chain(info.aliases) {
@@ -1415,7 +1448,7 @@ impl Hooks for Skript {
             _ => None,
         };
         if root == "skript" || root == "sk" {
-            let refresh = self.with_manager(host, |_, m, b| {
+            let refresh = self.with_manager(host, |m, b| {
                 let before = m.command_registrations();
                 for line in m.skript_command_as(b, &args, sender.as_ref().map(|(u, _)| *u)) {
                     match sender.as_ref() {
@@ -1424,7 +1457,7 @@ impl Hooks for Skript {
                     }
                 }
                 before != m.command_registrations()
-            });
+            }).unwrap_or(false);
             if refresh {
                 // The scripts' commands changed: every mod is asked again and the trees are resent.
                 host.commands().refresh_commands();
@@ -1437,13 +1470,14 @@ impl Hooks for Skript {
             _ => return Flow::Continue,
         };
         let sender = manager::CommandSender { player: sender, op };
-        self.with_manager(host, |_, m, b| {
+        self.with_manager(host, |m, b| {
             if m.run_command(b, &root, &sender, &args) {
                 Flow::Cancel
             } else {
                 Flow::Continue
             }
         })
+        .unwrap_or(Flow::Continue)
     }
 
     fn server_tick(&self, host: &mut dyn ServerHost, event: &mut ServerTickEvent<'_>) {
@@ -1456,12 +1490,16 @@ impl Hooks for Skript {
         ) {
             return;
         }
-        self.with_manager(host, |st, m, b| {
-            for (name, data) in std::mem::take(&mut st.queued) {
-                m.fire(b, name, data);
+        let queued = std::mem::take(&mut lock(&self.st).queued);
+        let ran = self.with_manager(host, |m, b| {
+            for (name, data) in &queued {
+                m.fire(b, name, data.clone());
             }
             m.tick(b);
         });
+        if ran.is_none() {
+            lock(&self.st).queued.extend(queued);
+        }
     }
 
     fn player_logged_in(&self, host: &mut dyn ServerHost, event: &mut PlayerLoggedInEvent<'_>) {
@@ -1479,7 +1517,7 @@ impl Hooks for Skript {
             .player(uuid)
             .and_then(|p| p.stat(&*host, StatType::Custom, "minecraft:leave_game"))
             .is_some_and(|n| n == 0);
-        self.with_manager(host, |_, m, b| {
+        self.with_manager(host, |m, b| {
             if first {
                 m.fire(b, "first join", data.clone());
             }
@@ -1496,7 +1534,7 @@ impl Hooks for Skript {
             player: Some(player_value(event.player, &name)),
             ..Event::default()
         };
-        self.with_manager(host, |_, m, b| m.fire(b, "quit", data));
+        self.with_manager(host, |m, b| m.fire(b, "quit", data));
     }
 
     // -- events of the syntax library. The hooks with a host can cancel; the others queue the event.
@@ -1524,7 +1562,7 @@ impl Hooks for Skript {
         let data = Event::default()
             .with("victim", Value::EntityType(event.kind.to_owned()))
             .with("damage", Value::Num(f64::from(event.container.original())));
-        lock(&self.st).queued.push(("damage", data));
+        lock(&self.st).queued.push(("damage".to_owned(), data));
     }
 
     // UNVERIFIED: `pos` (block position) and `canceled` (the out flag, set to keep the block).
@@ -1625,7 +1663,7 @@ impl Hooks for Skript {
         if !admin {
             return;
         }
-        let words = self.with_manager(host, |_, m, _| m.completions(rest));
+        let words = self.with_manager(host, |m, _| m.completions(rest)).unwrap_or_default();
         for word in words {
             event
                 .suggestions
@@ -1685,7 +1723,7 @@ impl Hooks for Skript {
             ..Event::default()
         };
         let probe = data.clone();
-        self.with_manager(host, |_, m, b| m.fire(b, "chat", data));
+        self.with_manager(host, |m, b| m.fire(b, "chat", data));
         if let Some(text) = probe.changed_message() {
             *event.message = Text::literal(text);
         }
