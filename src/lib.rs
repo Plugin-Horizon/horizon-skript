@@ -1352,6 +1352,16 @@ fn verdict(cancelled: bool) -> Flow {
 
 #[mod_api::horizon_mod]
 impl Hooks for Skript {
+    /// The particles a script may draw by name: a mod gets a particle's key only here (the table
+    /// `particle_by_name` reads; without it every `draw ... particle` drew nothing).
+    fn register(&self, r: &mut dyn Registrar, _: &RegistrationContext) {
+        let keys = PARTICLE_NAMES
+            .iter()
+            .map(|name| ((*name).to_owned(), r.particle_key(&format!("minecraft:{name}"))))
+            .collect();
+        *PARTICLE_KEYS.lock().unwrap_or_else(|e| e.into_inner()) = Some(keys);
+    }
+
     fn register_configs(&self, _: HostSide, event: &mut mod_api::RegisterConfigsEvent<'_>) {
         event
             .configs
