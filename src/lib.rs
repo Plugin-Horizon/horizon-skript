@@ -29,7 +29,7 @@ use mod_api::{
     PermissionValueType,
 };
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -76,6 +76,8 @@ struct State {
     /// `cancel event` on `on damage` cannot stop the hit.
     queued: Vec<(String, Event)>,
     names: HashMap<u128, String>,
+    /// The nodes declared at gathering: only these may gate a script command in the engine.
+    declared_nodes: HashSet<String>,
     /// The scripts are running (the manager is taken out and the lock released): a hook fired by
     /// their own actions (a console `weather` -> `weather_change`) must not wait for them.
     busy: bool,
@@ -1115,6 +1117,14 @@ fn json_text(s: &str) -> String {
     format!("{{\"text\":\"{escaped}\"}}")
 }
 
+/// The script commands' root words with the node the engine gates them with (see
+/// `manager::command_labels`); a node that was not declared at gathering is left out.
+fn script_command_labels(plugin: &Skript, host: &mut dyn ServerHost) -> Vec<(String, Option<String>)> {
+    let declared = lock(&plugin.st).declared_nodes.clone();
+    let infos = plugin.with_manager(host, |m, _| m.command_infos()).unwrap_or_default();
+    manager::gate_by_declared(manager::command_labels(infos, is_command_label), &declared)
+}
+
 /// The level name from server.properties (`level-name`), `world` when missing.
 /// Whether a script command's name can be registered: lower-case letters, digits, `_` and `-`.
 fn is_command_label(label: &str) -> bool {
@@ -1403,6 +1413,7 @@ impl Hooks for Skript {
         names.extend(manager::scan_permission_nodes(std::path::Path::new(&folder)));
         names.sort();
         names.dedup();
+        lock(&self.st).declared_nodes = names.iter().cloned().collect();
         for name in names {
             let _ = event.nodes.add(
                 PermissionNode::new(name, PermissionValueType::Boolean),
@@ -1413,20 +1424,27 @@ impl Hooks for Skript {
 
     fn register_commands(&self, host: &mut dyn ServerHost, event: &mut RegisterCommandsEvent<'_>) {
         // The scripts' `command /name:` triggers and their aliases (loads the scripts on the first call).
-        let infos = self.with_manager(host, |m, _| m.command_infos()).unwrap_or_default();
-        let mut seen = std::collections::HashSet::new();
-        for (name, info) in infos {
-            for label in std::iter::once(name).chain(info.aliases) {
-                if !is_command_label(&label) || !seen.insert(label.clone()) {
-                    continue;
-                }
+        // Commands with a `permission:` line go through `register_node_commands` (the engine hides and
+        // refuses them); the rest are open to everyone.
+        for (label, node) in script_command_labels(self, host) {
+            if node.is_none() {
                 event.commands.push(Command::new(&label));
                 event.commands.push(Command::new(&format!("{label} <args:text>")));
             }
         }
     }
 
-    fn register_node_commands(&self, _host: &mut dyn ServerHost, event: &mut RegisterNodeCommandsEvent<'_>) {
+    fn register_node_commands(&self, host: &mut dyn ServerHost, event: &mut RegisterNodeCommandsEvent<'_>) {
+        // Script commands with a `permission:` line: the node decides who sees and runs them (LuckPerms
+        // answers it; the built-in handler uses operator level 2, as the node's declared default). The
+        // check in the script runner stays as a second layer.
+        for (label, node) in script_command_labels(self, host) {
+            if let Some(node) = node {
+                let node = PermissionNode::new(node, PermissionValueType::Boolean);
+                event.commands.push(Command::op(&label, 2).with_node(&node));
+                event.commands.push(Command::op(&format!("{label} <args:text>"), 2).with_node(&node));
+            }
+        }
         // plugin.yml: `skript`, alias `sk`, permission skript.admin (default op). The node decides when a
         // permissions mod answers; the level 2 only without one. `player_command` gives the Bukkit line.
         for usage in ["skript", "skript <args:text>", "sk", "sk <args:text>"] {
@@ -1458,15 +1476,16 @@ impl Hooks for Skript {
             _ => None,
         };
         if root == "skript" || root == "sk" {
+            let declared = lock(&self.st).declared_nodes.clone();
             let refresh = self.with_manager(host, |m, b| {
-                let before = m.command_registrations();
+                let before = (m.command_registrations(), m.command_gate(&declared));
                 for line in m.skript_command_as(b, &args, sender.as_ref().map(|(u, _)| *u)) {
                     match sender.as_ref() {
                         Some((uuid, _)) => b.send(*uuid, &line),
                         None => b.log(&line),
                     }
                 }
-                before != m.command_registrations()
+                before != (m.command_registrations(), m.command_gate(&declared))
             }).unwrap_or(false);
             if refresh {
                 // The scripts' commands changed: every mod is asked again and the trees are resent.

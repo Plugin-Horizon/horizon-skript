@@ -1,6 +1,6 @@
 id = "skript"
 name = "Skript"
-version = "0.1.0"
+version = "0.1.2"
 description = "The Skript language: .sk scripts with Skript's syntax, events, commands and functions, run by the horizon-skript core."
 authors = ["LionSpacer"]
 api = "0.2"

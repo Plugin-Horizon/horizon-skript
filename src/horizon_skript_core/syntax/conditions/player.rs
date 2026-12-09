@@ -5,6 +5,7 @@
 //! `CondContains` (inventories), `CondCanSee` and `CondIsWithin` (worlds).
 
 use crate::horizon_skript_core::error::RunError;
+use crate::horizon_skript_core::expr::Expr;
 use crate::horizon_skript_core::host::PlayerState;
 use crate::horizon_skript_core::pattern::PatternError;
 use crate::horizon_skript_core::registry::{Matched, Registry};
@@ -12,7 +13,8 @@ use crate::horizon_skript_core::run::Ctx;
 use crate::horizon_skript_core::syntax::support::{self, count_in, items, negated, player_of, slot};
 use crate::horizon_skript_core::value::Value;
 
-/// Whether every player in the first slot has a property. Negation (mark 1) is applied here.
+/// Whether the players in the first slot have a property: every one of them, or any one for an
+/// `or` list (`{_a} or {_b} has ...`). Negation (mark 1) is applied to each player, as Skript does.
 fn every_player(
     cx: &mut Ctx<'_>,
     m: &Matched,
@@ -22,14 +24,17 @@ fn every_player(
     if players.is_empty() {
         return Ok(negated(m));
     }
-    let mut all = true;
+    let any = matches!(m.expr(0), Some(Expr::List(_, true)));
+    let mut verdicts = Vec::with_capacity(players.len());
     for p in &players {
         let (uuid, _) = player_of(p)?;
-        if !check(uuid, cx.host.player_state(uuid)) {
-            all = false;
-        }
+        verdicts.push(check(uuid, cx.host.player_state(uuid)) != negated(m));
     }
-    Ok(all != negated(m))
+    Ok(if any {
+        verdicts.iter().any(|v| *v)
+    } else {
+        verdicts.iter().all(|v| *v)
+    })
 }
 
 /// Holds for a player who is online and has the property `f`.
@@ -92,20 +97,30 @@ fn permission(cx: &mut Ctx<'_>, m: &Matched) -> Result<bool, RunError> {
         .iter()
         .map(support::text_of)
         .collect();
+    // `has permission "a", "b" or "c"` holds for any node, `"a" and "b"` (or a plain comma list) for all.
+    let any = matches!(m.expr(1), Some(Expr::List(_, true)));
     let host = cx.host;
     every_player(cx, m, |uuid, s| {
-        s.is_some() && nodes.iter().all(|n| host.has_permission(uuid, n))
+        s.is_some()
+            && if any {
+                nodes.iter().any(|n| host.has_permission(uuid, n))
+            } else {
+                nodes.iter().all(|n| host.has_permission(uuid, n))
+            }
     })
 }
 
 /// `player has 4 flint and 2 iron ingots`: the inventory holds every item in at least that amount.
 fn inventory_has(cx: &mut Ctx<'_>, m: &Matched) -> Result<bool, RunError> {
     let wanted = items(slot(cx, m, 1)?);
+    // `has 4 flint or 2 iron ingots` holds for any item, `and` (or a plain comma list) for all.
+    let any = matches!(m.expr(1), Some(Expr::List(_, true)));
     with_state(cx, m, |s| {
-        wanted.iter().all(|w| match w {
+        let has = |w: &Value| match w {
             Value::ItemType { id, amount, .. } => count_in(s, id) >= *amount,
             _ => false,
-        })
+        };
+        if any { wanted.iter().any(has) } else { wanted.iter().all(has) }
     })
 }
 
@@ -221,4 +236,98 @@ pub fn register(reg: &mut Registry) -> Result<(), PatternError> {
         in_world,
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::horizon_skript_core::host::Recorder;
+    use crate::horizon_skript_core::syntax::effects::fixtures::state;
+    use crate::horizon_skript_core::syntax::support::testing::run;
+
+    /// Alice (online) holding exactly `nodes`; the verdict of `if <cond>` as a bool.
+    fn holds(nodes: &[&str], cond: &str) -> bool {
+        let mut h = Recorder::with_players(&[(1, "Alice")]);
+        h.states.push((1, state()));
+        h.permissions = nodes.iter().map(|n| (1, (*n).to_owned())).collect();
+        let logs = run(
+            &h,
+            &format!("\tif {cond}:\n\t\tbroadcast \"yes\"\n\telse:\n\t\tbroadcast \"no\"\n"),
+        );
+        assert!(logs.is_empty(), "{logs:?}");
+        let out = h.broadcasts.borrow().clone();
+        assert_eq!(out.len(), 1, "{out:?}");
+        out[0] == "yes"
+    }
+
+    #[test]
+    fn an_or_list_of_permissions_means_any() {
+        let or = r#"Alice has permission "group.core", "group.admin" or "group.maincharacter""#;
+        assert!(holds(&["group.admin"], or));
+        assert!(holds(&["group.maincharacter"], or));
+        assert!(holds(&["group.core"], or));
+        assert!(!holds(&["group.other"], or));
+        assert!(!holds(&[], or));
+        assert!(holds(&["b.x"], r#"Alice has permission "a.x" or "b.x""#));
+        assert!(holds(&["b.x"], r#"Alice has permission "a.x", or "b.x""#));
+        assert!(!holds(&["c.x"], r#"Alice has permission "a.x" or "b.x""#));
+    }
+
+    #[test]
+    fn an_and_list_of_permissions_means_all() {
+        let and = r#"Alice has permission "group.core", "group.admin" and "group.maincharacter""#;
+        assert!(!holds(&["group.admin"], and));
+        assert!(holds(&["group.core", "group.admin", "group.maincharacter"], and));
+        assert!(!holds(&["a.x"], r#"Alice has permission "a.x", "b.x""#));
+        assert!(holds(&["a.x", "b.x"], r#"Alice has permission "a.x", "b.x""#));
+    }
+
+    #[test]
+    fn one_permission_and_the_negated_form_still_work() {
+        assert!(holds(&["a.x"], r#"Alice has permission "a.x""#));
+        assert!(!holds(&[], r#"Alice has permission "a.x""#));
+        assert!(holds(&[], r#"Alice does not have permission "a.x" or "b.x""#));
+        assert!(!holds(&["b.x"], r#"Alice does not have permission "a.x" or "b.x""#));
+    }
+
+    /// Alice (holding `perm_a`, 3 flint) and Bob (online, nothing); the verdict of `if <cond>`.
+    fn two_players(cond: &str) -> bool {
+        use crate::horizon_skript_core::host::ItemStack;
+        let mut h = Recorder::with_players(&[(1, "Alice"), (2, "Bob")]);
+        let mut alice = state();
+        alice.inventory = vec![ItemStack { id: "minecraft:flint".into(), amount: 3, name: None }];
+        h.states.push((1, alice));
+        h.states.push((2, state()));
+        h.permissions = vec![(1, "perm.a".to_owned())];
+        let logs = run(
+            &h,
+            &format!("\tif {cond}:\n\t\tbroadcast \"yes\"\n\telse:\n\t\tbroadcast \"no\"\n"),
+        );
+        assert!(logs.is_empty(), "{logs:?}");
+        let out = h.broadcasts.borrow().clone();
+        assert_eq!(out.len(), 1, "{out:?}");
+        out[0] == "yes"
+    }
+
+    #[test]
+    fn an_or_list_of_players_means_any() {
+        let p = r#"has permission "perm.a""#;
+        assert!(two_players(&format!("Alice or Bob {p}")));
+        assert!(two_players(&format!("Bob or Alice {p}")));
+        assert!(!two_players(&format!("Alice and Bob {p}")));
+        assert!(!two_players(&format!("Alice, Bob {p}")));
+        assert!(two_players(&format!("Alice {p}")));
+        assert!(!two_players(&format!("Bob {p}")));
+        // Negation is per player: Bob lacks it, so "Alice or Bob does not have" holds.
+        assert!(two_players(r#"Alice or Bob does not have permission "perm.a""#));
+        assert!(!two_players(r#"Alice and Bob do not have permission "perm.a""#));
+    }
+
+    #[test]
+    fn an_or_list_of_items_means_any() {
+        assert!(two_players("Alice has 4 flint or 3 flint"));
+        assert!(!two_players("Alice has 4 flint or 5 flint"));
+        assert!(!two_players("Alice has 4 flint and 3 flint"));
+        assert!(two_players("Alice has 3 flint and 1 flint"));
+        assert!(two_players("Alice has 3 flint"));
+    }
 }
