@@ -215,7 +215,8 @@ impl SkHost for Bridge<'_> {
     // The scripts' `permission:` nodes and `player has permission`. The nodes the script files name
     // are declared at gathering (operator level 2, as Bukkit's default `op`). A node nobody declared
     // (a dynamic one such as `has permission "%{_x}%"`) is answered as Bukkit answers an unknown node:
-    // for operators only. Any other error is a denial.
+    // for operators only. An undeclared `group.*` node is answered by whichever mod declared it
+    // (coresmpessentials); otherwise it is operators only. Any other error is a denial.
     fn has_permission(&self, uuid: u128, node: &str) -> bool {
         self.with(|h| {
             let Some(p) = h.player(uuid) else {
@@ -1403,7 +1404,8 @@ impl Hooks for Skript {
     }
 
     /// Declares the plugin.yml permissions (default op: operator level 2 without a permission provider's
-    /// answer) and every node the script files name (`permission:` lines, `has permission "..."`).
+    /// answer) and every node the script files name (`permission:` lines, `has permission "..."`), except
+    /// the permission provider's `group.*` nodes (`manager::UNDECLARED_PREFIXES`): their owner declares them.
     fn permission_gather_nodes(&self, event: &mut PermissionGatherNodesEvent<'_>) {
         let folder = lock(&self.st)
             .folder
@@ -1413,6 +1415,7 @@ impl Hooks for Skript {
         names.extend(manager::scan_permission_nodes(std::path::Path::new(&folder)));
         names.sort();
         names.dedup();
+        let names = manager::declarable_nodes(names);
         lock(&self.st).declared_nodes = names.iter().cloned().collect();
         for name in names {
             let _ = event.nodes.add(

@@ -1403,6 +1403,17 @@ pub fn gate_by_declared(
         .collect()
 }
 
+/// Name prefixes of nodes skript names but never declares: `group.<name>` is the permission
+/// provider's group membership (LuckPerms). No plugin.yml declares them; on our servers
+/// coresmpessentials declares the ones it uses (`hide.exempt-permissions`) with its own default,
+/// and a second declaration with skript's default is refused and logged by the engine.
+pub const UNDECLARED_PREFIXES: &[&str] = &["group."];
+
+/// The nodes skript declares at gathering: `names` without the ones under `UNDECLARED_PREFIXES`.
+pub fn declarable_nodes(names: Vec<String>) -> Vec<String> {
+    names.into_iter().filter(|n| !UNDECLARED_PREFIXES.iter().any(|p| n.starts_with(p))).collect()
+}
+
 /// Every permission node the `.sk` files below `dir` name (disabled files too), sorted and
 /// without duplicates. An unreadable folder or file gives nothing for it.
 pub fn scan_permission_nodes(dir: &Path) -> Vec<String> {
@@ -1466,6 +1477,26 @@ mod permission_tests {
                 "e.f"
             ]
         );
+    }
+
+    #[test]
+    fn group_nodes_are_left_to_the_mod_that_owns_them() {
+        let names = ["admin.hideall", "group.core", "group.admin", "groupie.x", "skript.admin"]
+            .map(str::to_owned)
+            .to_vec();
+        assert_eq!(declarable_nodes(names), vec!["admin.hideall", "groupie.x", "skript.admin"]);
+    }
+
+    #[test]
+    fn the_hideall_script_declares_only_its_command_node() {
+        let src = "command /hideall:\n\
+                   \tpermission: admin.hideall\n\
+                   \ttrigger:\n\
+                   \t\tif {_p} has permission \"group.core\", \"group.admin\" or \"group.maincharacter\":\n\
+                   \t\t\tstop\n";
+        let nodes = declarable_nodes(permission_nodes_in(src));
+        assert!(nodes.iter().all(|n| !n.starts_with("group.")), "{nodes:?}");
+        assert!(nodes.contains(&"admin.hideall".to_owned()));
     }
 
     #[test]
