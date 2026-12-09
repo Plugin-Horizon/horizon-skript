@@ -13,7 +13,8 @@ use crate::horizon_skript_core::run::Ctx;
 use crate::horizon_skript_core::syntax::support::{self, count_in, items, negated, player_of, slot};
 use crate::horizon_skript_core::value::Value;
 
-/// Whether every player in the first slot has a property. Negation (mark 1) is applied here.
+/// Whether the players in the first slot have a property: every one of them, or any one for an
+/// `or` list (`{_a} or {_b} has ...`). Negation (mark 1) is applied to each player, as Skript does.
 fn every_player(
     cx: &mut Ctx<'_>,
     m: &Matched,
@@ -23,14 +24,17 @@ fn every_player(
     if players.is_empty() {
         return Ok(negated(m));
     }
-    let mut all = true;
+    let any = matches!(m.expr(0), Some(Expr::List(_, true)));
+    let mut verdicts = Vec::with_capacity(players.len());
     for p in &players {
         let (uuid, _) = player_of(p)?;
-        if !check(uuid, cx.host.player_state(uuid)) {
-            all = false;
-        }
+        verdicts.push(check(uuid, cx.host.player_state(uuid)) != negated(m));
     }
-    Ok(all != negated(m))
+    Ok(if any {
+        verdicts.iter().any(|v| *v)
+    } else {
+        verdicts.iter().all(|v| *v)
+    })
 }
 
 /// Holds for a player who is online and has the property `f`.
@@ -109,11 +113,14 @@ fn permission(cx: &mut Ctx<'_>, m: &Matched) -> Result<bool, RunError> {
 /// `player has 4 flint and 2 iron ingots`: the inventory holds every item in at least that amount.
 fn inventory_has(cx: &mut Ctx<'_>, m: &Matched) -> Result<bool, RunError> {
     let wanted = items(slot(cx, m, 1)?);
+    // `has 4 flint or 2 iron ingots` holds for any item, `and` (or a plain comma list) for all.
+    let any = matches!(m.expr(1), Some(Expr::List(_, true)));
     with_state(cx, m, |s| {
-        wanted.iter().all(|w| match w {
+        let has = |w: &Value| match w {
             Value::ItemType { id, amount, .. } => count_in(s, id) >= *amount,
             _ => false,
-        })
+        };
+        if any { wanted.iter().any(has) } else { wanted.iter().all(has) }
     })
 }
 
@@ -280,5 +287,47 @@ mod tests {
         assert!(!holds(&[], r#"Alice has permission "a.x""#));
         assert!(holds(&[], r#"Alice does not have permission "a.x" or "b.x""#));
         assert!(!holds(&["b.x"], r#"Alice does not have permission "a.x" or "b.x""#));
+    }
+
+    /// Alice (holding `perm_a`, 3 flint) and Bob (online, nothing); the verdict of `if <cond>`.
+    fn two_players(cond: &str) -> bool {
+        use crate::horizon_skript_core::host::ItemStack;
+        let mut h = Recorder::with_players(&[(1, "Alice"), (2, "Bob")]);
+        let mut alice = state();
+        alice.inventory = vec![ItemStack { id: "minecraft:flint".into(), amount: 3, name: None }];
+        h.states.push((1, alice));
+        h.states.push((2, state()));
+        h.permissions = vec![(1, "perm.a".to_owned())];
+        let logs = run(
+            &h,
+            &format!("\tif {cond}:\n\t\tbroadcast \"yes\"\n\telse:\n\t\tbroadcast \"no\"\n"),
+        );
+        assert!(logs.is_empty(), "{logs:?}");
+        let out = h.broadcasts.borrow().clone();
+        assert_eq!(out.len(), 1, "{out:?}");
+        out[0] == "yes"
+    }
+
+    #[test]
+    fn an_or_list_of_players_means_any() {
+        let p = r#"has permission "perm.a""#;
+        assert!(two_players(&format!("Alice or Bob {p}")));
+        assert!(two_players(&format!("Bob or Alice {p}")));
+        assert!(!two_players(&format!("Alice and Bob {p}")));
+        assert!(!two_players(&format!("Alice, Bob {p}")));
+        assert!(two_players(&format!("Alice {p}")));
+        assert!(!two_players(&format!("Bob {p}")));
+        // Negation is per player: Bob lacks it, so "Alice or Bob does not have" holds.
+        assert!(two_players(r#"Alice or Bob does not have permission "perm.a""#));
+        assert!(!two_players(r#"Alice and Bob do not have permission "perm.a""#));
+    }
+
+    #[test]
+    fn an_or_list_of_items_means_any() {
+        assert!(two_players("Alice has 4 flint or 3 flint"));
+        assert!(!two_players("Alice has 4 flint or 5 flint"));
+        assert!(!two_players("Alice has 4 flint and 3 flint"));
+        assert!(two_players("Alice has 3 flint and 1 flint"));
+        assert!(two_players("Alice has 3 flint"));
     }
 }

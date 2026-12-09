@@ -770,6 +770,15 @@ impl Manager {
         names
     }
 
+    /// What the engine's command tree depends on: every command label with the node the engine gates
+    /// it with (see [`gate_by_declared`]), sorted. A reload that changes only a `permission:` line
+    /// changes this, so the glue sees it needs to resend the trees.
+    pub fn command_gate(&self, declared: &std::collections::HashSet<String>) -> Vec<(String, Option<String>)> {
+        let mut out = gate_by_declared(command_labels(self.command_infos(), |_| true), declared);
+        out.sort();
+        out
+    }
+
     /// Every command name a trigger of an enabled script answers, for the glue to register.
     pub fn command_names(&self) -> Vec<String> {
         let mut names: Vec<String> = self
@@ -1381,6 +1390,19 @@ pub fn command_labels(
     out
 }
 
+/// Keeps a command's node only when it was declared at gathering. The engine declares nodes once, so
+/// a node a reload brought in is unknown to it and answers `Unregistered` (a refusal for everybody);
+/// such a command stays a plain one and the script runner's own check enforces its `permission:`.
+pub fn gate_by_declared(
+    labels: Vec<(String, Option<String>)>,
+    declared: &std::collections::HashSet<String>,
+) -> Vec<(String, Option<String>)> {
+    labels
+        .into_iter()
+        .map(|(label, node)| (label, node.filter(|n| declared.contains(n))))
+        .collect()
+}
+
 /// Every permission node the `.sk` files below `dir` name (disabled files too), sorted and
 /// without duplicates. An unreadable folder or file gives nothing for it.
 pub fn scan_permission_nodes(dir: &Path) -> Vec<String> {
@@ -1450,6 +1472,51 @@ mod permission_tests {
     fn a_dynamic_first_literal_and_spaces_are_still_left_out() {
         let src = "if p has permission \"%{_n}%\", \"two words\" or \"ok.node\":\n";
         assert_eq!(permission_nodes_in(src), vec!["ok.node"]);
+    }
+
+    #[test]
+    fn a_node_nobody_declared_does_not_gate_the_command() {
+        let declared: std::collections::HashSet<String> = ["admin.hide".to_owned()].into();
+        let labels = vec![
+            ("hide".to_owned(), Some("admin.hide".to_owned())),
+            ("npcfoo".to_owned(), Some("coresmp.npcfoo.admin".to_owned())),
+            ("spawn".to_owned(), None),
+        ];
+        assert_eq!(
+            gate_by_declared(labels, &declared),
+            vec![
+                ("hide".to_owned(), Some("admin.hide".to_owned())),
+                ("npcfoo".to_owned(), None),
+                ("spawn".to_owned(), None),
+            ]
+        );
+    }
+
+    fn gate_of(src: &str, declared: &[&str]) -> Vec<(String, Option<String>)> {
+        let host = crate::horizon_skript_core::host::Recorder::with_players(&[]);
+        let mut m = Manager::new(
+            crate::horizon_skript_core::Registry::new(),
+            std::path::PathBuf::from("unused"),
+        );
+        m.load_source(&host, "t.sk", src, true).expect("the script parses");
+        let declared = declared.iter().map(|n| (*n).to_owned()).collect();
+        m.command_gate(&declared)
+    }
+
+    #[test]
+    fn a_changed_or_removed_permission_line_changes_the_engine_gate() {
+        let body = "\ttrigger:\n\t\tbroadcast \"x\"\n";
+        let declared = ["coresmp.a.admin", "coresmp.a.use"];
+        let admin = gate_of(&format!("command /npca:\n\tpermission: coresmp.a.admin\n{body}"), &declared);
+        let used = gate_of(&format!("command /npca:\n\tpermission: coresmp.a.use\n{body}"), &declared);
+        let open = gate_of(&format!("command /npca:\n{body}"), &declared);
+        assert_eq!(admin, vec![("npca".to_owned(), Some("coresmp.a.admin".to_owned()))]);
+        assert_ne!(admin, used);
+        assert_ne!(admin, open);
+        assert_eq!(open, vec![("npca".to_owned(), None)]);
+        // A node the engine does not know does not gate; changing it changes nothing.
+        let unknown = gate_of(&format!("command /npca:\n\tpermission: not.declared\n{body}"), &declared);
+        assert_eq!(unknown, open);
     }
 
     fn info(permission: Option<&str>, aliases: &[&str]) -> CommandInfo {
