@@ -1325,10 +1325,13 @@ fn executable_by_text(by: &[ExecutableBy]) -> String {
 }
 
 /// The permission nodes a script's text names: the `permission:` line of a command and a
-/// string literal right after `has permission` / `have permission`. Nodes with an expression
-/// in them (`%`) or with spaces cannot be known before the script runs and are left out.
+/// string literal right after `has permission` / `have permission`, and every further literal of
+/// that list (`has permission "a", "b" or "c"`). Nodes with an expression in them (`%`) or with
+/// spaces cannot be known before the script runs and are left out.
 pub fn permission_nodes_in(source: &str) -> Vec<String> {
-    let literal = Regex::new(r#"(?i)\bpermissions?\s+"([^"%]+)""#).expect("a valid regex");
+    let list = Regex::new(r#"(?i)\bpermissions?\s+("[^"]*"(?:\s*(?:,\s*or|,\s*and|,|and|or)\s*"[^"]*")*)"#)
+        .expect("a valid regex");
+    let literal = Regex::new(r#""([^"]*)""#).expect("a valid regex");
     let mut out = Vec::new();
     for raw in source.lines() {
         let line = crate::horizon_skript_core::script::strip_comment(raw);
@@ -1341,10 +1344,37 @@ pub fn permission_nodes_in(source: &str) -> Vec<String> {
                 continue;
             }
         }
-        for cap in literal.captures_iter(line) {
-            let node = cap[1].trim();
-            if !node.is_empty() && !node.contains(char::is_whitespace) {
-                out.push(node.to_owned());
+        for items in list.captures_iter(line) {
+            for cap in literal.captures_iter(&items[1]) {
+                let node = cap[1].trim();
+                if !node.is_empty() && !node.contains('%') && !node.contains(char::is_whitespace) {
+                    out.push(node.to_owned());
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The root words script commands register under (each command's name and aliases, once, in order),
+/// with the permission node the engine should ask for it: the command's `permission:` line, when it
+/// is a usable node (no spaces, no `%`). `valid` filters labels the engine cannot register.
+pub fn command_labels(
+    infos: Vec<(String, CommandInfo)>,
+    valid: impl Fn(&str) -> bool,
+) -> Vec<(String, Option<String>)> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for (name, info) in infos {
+        let node = info
+            .permission
+            .as_deref()
+            .map(str::trim)
+            .filter(|n| !n.is_empty() && !n.contains('%') && !n.contains(char::is_whitespace))
+            .map(str::to_owned);
+        for label in std::iter::once(name).chain(info.aliases) {
+            if valid(&label) && seen.insert(label.clone()) {
+                out.push((label, node.clone()));
             }
         }
     }
@@ -1385,4 +1415,70 @@ fn collect(dir: &Path, prefix: &str, out: &mut Vec<String>) -> std::io::Result<(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod permission_tests {
+    use super::*;
+
+    #[test]
+    fn every_node_of_a_permission_list_is_declared() {
+        let src = "command /hideall:\n\
+                   \tpermission: admin.hideall\n\
+                   \ttrigger:\n\
+                   \t\tif {_p} has permission \"group.core\", \"group.admin\" or \"group.maincharacter\":\n\
+                   \t\t\tstop\n\
+                   \t\tif {_p} has permission \"a.b\", \"%{_n}%\" and \"c.d\":\n\
+                   \t\t\tstop\n\
+                   \t\tif {_p} has permission \"e.f\":\n\
+                   \t\t\tsend \"x, y or z\" to {_p}\n";
+        assert_eq!(
+            permission_nodes_in(src),
+            vec![
+                "admin.hideall",
+                "group.core",
+                "group.admin",
+                "group.maincharacter",
+                "a.b",
+                "c.d",
+                "e.f"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_dynamic_first_literal_and_spaces_are_still_left_out() {
+        let src = "if p has permission \"%{_n}%\", \"two words\" or \"ok.node\":\n";
+        assert_eq!(permission_nodes_in(src), vec!["ok.node"]);
+    }
+
+    fn info(permission: Option<&str>, aliases: &[&str]) -> CommandInfo {
+        CommandInfo {
+            permission: permission.map(str::to_owned),
+            aliases: aliases.iter().map(|a| (*a).to_owned()).collect(),
+            ..CommandInfo::default()
+        }
+    }
+
+    #[test]
+    fn script_commands_carry_their_permission_node() {
+        let infos = vec![
+            ("hide".to_owned(), info(Some("admin.hide"), &["h", "Bad Alias"])),
+            ("spawn".to_owned(), info(None, &[])),
+            ("hide".to_owned(), info(None, &[])),
+            ("odd".to_owned(), info(Some("two words"), &[])),
+            ("dyn".to_owned(), info(Some("a.%{x}%"), &[])),
+        ];
+        let valid = |l: &str| !l.contains(' ');
+        assert_eq!(
+            command_labels(infos, valid),
+            vec![
+                ("hide".to_owned(), Some("admin.hide".to_owned())),
+                ("h".to_owned(), Some("admin.hide".to_owned())),
+                ("spawn".to_owned(), None),
+                ("odd".to_owned(), None),
+                ("dyn".to_owned(), None),
+            ]
+        );
+    }
 }

@@ -128,3 +128,9 @@ Round 6 (effects, blind)
 - Gaps (need an engine API): 88 effects, listed in 15 lines under `skript` in the upstream gap list (flight, sprint/sleep/swing states, respawn, entity flags, fire, explosions, mob AI, potion flags, block changes, event cancels, item meta, boss bar flags, visibility, world and server calls, transfer). Their upper bound is 111 of 153 effects.
 - Not done, core work (no engine API): `<effect> if <condition>` (`EffDoIf`), `assert`, `continue`, `debug`, `log ... to file`, `run`, script file enable/reload/unload, `transform ... using`, suppress-warnings sections, and the `sort ... by` form.
 - Unsure: blind, nothing built or run. Unit tests in `sorting.rs` use literal values (natural order, descending, mixed kinds).
+
+Round 10 (permission audit)
+- Fixed: `player has permission "a", "b" or "c"` is true for any node (an `or` list, also `, or`), and for all nodes with `and` or a plain comma list, as in Skript. The list keeps its and/or flag in `Expr::List(items, or)`; the permission condition reads it.
+- Fixed: the script scan declares every quoted node of a `has permission` list, not only the first, so LuckPerms answers for the 2nd and later nodes instead of the operator-level fallback.
+- Fixed: script commands with a `permission:` line are registered with that node (`register_node_commands`, level 2 for the built-in handler), so the engine hides and refuses them for players without the node. The check in the script runner stays as a second layer; Skript's `permission message:` text is shown only when the node is not enforced by the engine (the engine's own refusal replaces it).
+- Known limit: nodes are declared once, when the server gathers permission nodes. A `permission:` node added to a script and loaded with `/skript reload` is answered by operator level until the next restart (Bukkit's answer for an unknown node); new permission nodes and new commands need a server restart.

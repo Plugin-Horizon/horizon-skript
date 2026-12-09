@@ -1115,6 +1115,12 @@ fn json_text(s: &str) -> String {
     format!("{{\"text\":\"{escaped}\"}}")
 }
 
+/// The script commands' root words with their permission node (see `manager::command_labels`).
+fn script_command_labels(plugin: &Skript, host: &mut dyn ServerHost) -> Vec<(String, Option<String>)> {
+    let infos = plugin.with_manager(host, |m, _| m.command_infos()).unwrap_or_default();
+    manager::command_labels(infos, is_command_label)
+}
+
 /// The level name from server.properties (`level-name`), `world` when missing.
 /// Whether a script command's name can be registered: lower-case letters, digits, `_` and `-`.
 fn is_command_label(label: &str) -> bool {
@@ -1413,20 +1419,27 @@ impl Hooks for Skript {
 
     fn register_commands(&self, host: &mut dyn ServerHost, event: &mut RegisterCommandsEvent<'_>) {
         // The scripts' `command /name:` triggers and their aliases (loads the scripts on the first call).
-        let infos = self.with_manager(host, |m, _| m.command_infos()).unwrap_or_default();
-        let mut seen = std::collections::HashSet::new();
-        for (name, info) in infos {
-            for label in std::iter::once(name).chain(info.aliases) {
-                if !is_command_label(&label) || !seen.insert(label.clone()) {
-                    continue;
-                }
+        // Commands with a `permission:` line go through `register_node_commands` (the engine hides and
+        // refuses them); the rest are open to everyone.
+        for (label, node) in script_command_labels(self, host) {
+            if node.is_none() {
                 event.commands.push(Command::new(&label));
                 event.commands.push(Command::new(&format!("{label} <args:text>")));
             }
         }
     }
 
-    fn register_node_commands(&self, _host: &mut dyn ServerHost, event: &mut RegisterNodeCommandsEvent<'_>) {
+    fn register_node_commands(&self, host: &mut dyn ServerHost, event: &mut RegisterNodeCommandsEvent<'_>) {
+        // Script commands with a `permission:` line: the node decides who sees and runs them (LuckPerms
+        // answers it; the built-in handler uses operator level 2, as the node's declared default). The
+        // check in the script runner stays as a second layer.
+        for (label, node) in script_command_labels(self, host) {
+            if let Some(node) = node {
+                let node = PermissionNode::new(node, PermissionValueType::Boolean);
+                event.commands.push(Command::op(&label, 2).with_node(&node));
+                event.commands.push(Command::op(&format!("{label} <args:text>"), 2).with_node(&node));
+            }
+        }
         // plugin.yml: `skript`, alias `sk`, permission skript.admin (default op). The node decides when a
         // permissions mod answers; the level 2 only without one. `player_command` gives the Bukkit line.
         for usage in ["skript", "skript <args:text>", "sk", "sk <args:text>"] {

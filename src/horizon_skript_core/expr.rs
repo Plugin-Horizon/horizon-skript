@@ -22,8 +22,9 @@ pub enum Expr {
     /// A variable: its interpolated name. A name ending in `::*` is a list.
     Var(Vec<Part>),
     Arith(Op, Box<Expr>, Box<Expr>),
-    /// `a, b and c`, or a list of expressions in a plural slot.
-    List(Vec<Expr>),
+    /// `a, b and c`, or a list of expressions in a plural slot. The flag is true for an `or` list
+    /// (`a, b or c`): a value is flattened the same way, but a condition may read it as "any".
+    List(Vec<Expr>, bool),
     /// A call of a script function.
     Call(String, Vec<Expr>),
     /// An expression from the registry.
@@ -77,7 +78,7 @@ impl Expr {
                 let y = b.eval(cx)?;
                 arith(*op, &x, &y)
             }
-            Expr::List(items) => {
+            Expr::List(items, _) => {
                 let mut out = Vec::new();
                 for item in items {
                     match item.eval(cx)? {
@@ -408,13 +409,13 @@ impl<'a> Parser<'a> {
     /// A list is read as a list first: an item type name would otherwise swallow `64 stone and
     /// 1 flint` as one id.
     pub fn list(&self, text: &str, hint: &[&str]) -> Option<Expr> {
-        if let Some(parts) = split_list(text.trim()) {
+        if let Some((parts, or)) = split_list(text.trim()) {
             let items = parts
                 .iter()
                 .map(|p| self.expr(p, hint))
                 .collect::<Option<Vec<Expr>>>();
             if let Some(items) = items {
-                return Some(Expr::List(items));
+                return Some(Expr::List(items, or));
             }
         }
         self.expr(text, hint)
@@ -869,10 +870,12 @@ fn split_top(t: &str, sep: char) -> Vec<&str> {
     out
 }
 
-/// Splits a list at its top-level `, `, ` and ` and ` or ` separators.
-fn split_list(t: &str) -> Option<Vec<&str>> {
+/// Splits a list at its top-level `, `, ` and ` and ` or ` separators. The flag is true when the
+/// list is an `or` list: any ` or ` / `, or ` separator makes it one (Skript's `a, b or c`).
+fn split_list(t: &str) -> Option<(Vec<&str>, bool)> {
     let mask = top_mask(t);
     let mut out = Vec::new();
+    let mut or = false;
     let mut start = 0;
     let mut i = 0;
     while i < t.len() {
@@ -882,6 +885,7 @@ fn split_list(t: &str) -> Option<Vec<&str>> {
                 .into_iter()
                 .find(|s| t[i..].starts_with(s));
             if let Some(s) = sep {
+                or |= s.ends_with("or ");
                 out.push(&t[start..i]);
                 i += s.len();
                 start = i;
@@ -894,7 +898,7 @@ fn split_list(t: &str) -> Option<Vec<&str>> {
     if out.len() < 2 || out.iter().any(|p| p.trim().is_empty()) {
         return None;
     }
-    Some(out)
+    Some((out, or))
 }
 
 #[cfg(test)]
@@ -952,7 +956,10 @@ mod tests {
             split_top("a, (b, c), \"d, e\"", ','),
             vec!["a", " (b, c)", " \"d, e\""]
         );
-        assert_eq!(split_list("1, 2 and 3"), Some(vec!["1", "2", "3"]));
+        assert_eq!(split_list("1, 2 and 3"), Some((vec!["1", "2", "3"], false)));
+        assert_eq!(split_list("1, 2, or 3"), Some((vec!["1", "2", "3"], true)));
+        assert_eq!(split_list("1 or 2"), Some((vec!["1", "2"], true)));
+        assert_eq!(split_list("1, 2"), Some((vec!["1", "2"], false)));
         assert_eq!(split_list("\"a and b\""), None);
         assert_eq!(split_list("a, "), None);
         let m = top_mask("1 - (2 - 3)");
