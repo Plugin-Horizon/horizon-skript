@@ -547,6 +547,20 @@ impl Manager {
             .cloned()
     }
 
+    /// Whether `fire` of `event` would start anything: an enabled, loaded script has an `on <event>` trigger for it.
+    /// Cheap (no allocation): the glue asks before it builds the event's data for a hook that fires on every swing.
+    pub fn listens(&self, event: &str) -> bool {
+        self.scripts.values().any(|loaded| {
+            loaded.enabled
+                && loaded.script.as_ref().is_some_and(|script| {
+                    script
+                        .triggers
+                        .iter()
+                        .any(|t| matches!(t.kind, TriggerKind::Event(e) if e == event))
+                })
+        })
+    }
+
     /// Starts every enabled trigger of `event` (`join`, `chat`, ...) with the event's data.
     pub fn fire(&mut self, host: &dyn Host, event: &str, data: Event) {
         let mut starts: Vec<(String, Body, Arc<str>)> = Vec::new();

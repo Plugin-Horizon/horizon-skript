@@ -1243,9 +1243,24 @@ fn player_event(sk: &Skript, uuid: u128) -> Event {
     }
 }
 
+/// Whether firing `names` would start nothing: the manager is loaded, no script is running (a nested call is queued
+/// instead, see `fire_cancellable`) and no enabled script has an `on <event>` trigger for any of them. Then the
+/// firing is a no-op that cannot cancel anything: it is skipped. An unloaded manager still loads on the first firing.
+fn nobody_listens(sk: &Skript, names: &[&str]) -> bool {
+    let st = lock(&sk.st);
+    !st.busy
+        && st
+            .manager
+            .as_ref()
+            .is_some_and(|m| !names.iter().any(|name| m.listens(name)))
+}
+
 /// Fires each of `names` with `data` and says whether a trigger cancelled the event. The
 /// triggers run before this returns, so the cancel flag is set by then.
 fn fire_cancellable(sk: &Skript, host: &mut dyn ServerHost, names: &[&str], data: Event) -> Flow {
+    if nobody_listens(sk, names) {
+        return Flow::Continue;
+    }
     let probe = data.clone();
     let ran = sk.with_manager(host, |m, b| {
         for name in names {
@@ -1342,6 +1357,10 @@ fn fire_event(
     uuid: Option<u128>,
     values: Vec<(&'static str, Value)>,
 ) -> bool {
+    // No trigger for it: the event's data (the player's name, the values) is not built, the manager not run.
+    if nobody_listens(sk, &[name]) {
+        return false;
+    }
     let mut data = match uuid {
         Some(u) => player_event(sk, u),
         None => Event::default(),
